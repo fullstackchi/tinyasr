@@ -1279,6 +1279,9 @@ pub struct LangInfo {
     pub ends: String,
     /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ("lang.K.trim", Chinese ，、；：).
     pub trim: String,
+    /// The language's training labels use Turkish-style letters (Latin Uzbek models: ş ç ğ ö for sh ch gʻ oʻ):
+    /// shown words fold them to the language's own digraphs (see `show_quotes`). Set from the code (Latin Uzbek).
+    pub fold_tr: bool,
 }
 
 /// How a word is cut into timed units for the output.
@@ -1294,8 +1297,9 @@ pub enum Units {
 
 impl LangInfo {
     pub(crate) fn new(code: &str) -> LangInfo {
+        let lc = code.to_ascii_lowercase();
         LangInfo { code: code.into(), code0: format!("{code}\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
-                   ends: String::new(), trim: String::new() }
+                   ends: String::new(), trim: String::new(), fold_tr: lc.starts_with("uz") && !lc.contains("cyrl") }
     }
 }
 

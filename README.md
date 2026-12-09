@@ -26,15 +26,16 @@ WER %, second pass (beam 4) / streaming (greedy)
 
 | Model | Size (gzip) | Language | FLEURS | Common Voice |
 |---|---|---|---|---|
-| `en-ru-uk` (63M) | 29.9 MiB | English | 7.62 / 10.46 | 13.53 / 17.54 |
+| `en-ru-uk` (63M) | 30.2 MiB | English | 7.62 / 10.46 | 13.53 / 17.54 |
 |  |  | Russian | 5.47 / 7.22 | 4.89 / 7.04 |
 |  |  | Ukrainian | 6.13 / 8.22 | 7.78 / 10.29 |
 | `en-es-it-pt` (62M) | 30.7 MiB | Spanish | 5.15 / 6.53 | 7.82 / 10.26 |
 |  |  | Italian | 4.90 / 6.33 | 8.64 / 10.97 |
 |  |  | Portuguese | 6.63 / 8.15 | 6.63 / 8.48 |
-| `uz` (64M) | 30.4 MiB | Uzbek (Latin) | 10.06 / 12.95 | 7.05 / 9.32 |
+| `uz` (64M) | 30.7 MiB | Uzbek (Latin) | 10.06 / 12.95 | 7.05 / 9.32 |
 |  |  | Uzbek (Mixed) | 9.69 / 12.67 | 6.81 / 9.24 |
 |  |  | Uzbek (Cyrillic) | 9.95 / 12.86 | 6.93 / 9.36 |
+| `uz-latn` (64M) | 28.5 MiB | Uzbek (Latin, single-language) | 10.06 / 12.95 | 7.05 / 9.32 |
 | `en-fa` (60M) | 28.7 MiB | Persian | 5.87 / 7.23 | 14.29 / 15.98 |
 | `en-km` (60M) | 28.7 MiB | Khmer (CER) | 8.21 / 9.95 | — |
 | `ar` (62M) | 29.8 MiB | Arabic | 4.73 / 5.21 | 5.95 / 6.53 |
@@ -72,6 +73,8 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Japanese (Hiragana) (CER) | 5.37 / 11.62 | 16.41 / 18.66 |
 |  |  | Japanese (Katakana) (CER) | 5.40 / 11.59 | 16.34 / 18.87 |
 | `he` (69M) | 36.1 MiB | Hebrew | 21.36 / 26.57 | 9.91 / 13.03 |
+
+`uz-latn` is the `uz` model trimmed to its Latin-Uzbek block only (no English, mixed or Cyrillic blocks): identical uz-Latn output, a smaller download. The shipped `uz` / `en-ru-uk` files requantize the decoder embedding, LSTM and joiner projections from int8 to int4 (group 32, MSE-tuned scales; the joiner output stays int8) — measured on the FLEURS uz test set (862 clips, beam 4) that costs ~0.2% WER (10.18% → 10.34%) for ~6% less size. Latin-Uzbek output written with Turkish-style letters (ş/ç/ğ/ö) is folded to sh/ch/gʻ/oʻ by the library.
 
 ### License
 

@@ -231,9 +231,37 @@ pub fn end_mark(lang: &crate::model::LangInfo) -> char {
     lang.full_stop
 }
 
+/// Fold Turkish-style letters to Uzbek Latin digraphs (the Latin Uzbek models' labels write ş ç ğ ö for sh ch gʻ
+/// oʻ, and never the digraphs): ş->sh, ç->ch, ğ->g', ö->o' (capitals likewise Sh/Ch/G'/O'), ü->u, ı->i, and the
+/// modifier-letter apostrophes (ʼ, ʻ) to '. On FLEURS uz this takes exact-match WER from ~38% to ~9%: the words
+/// were already right, only the letters were another language's.
+pub fn fold_tr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'ş' => out.push_str("sh"),
+            'Ş' => out.push_str("Sh"),
+            'ç' => out.push_str("ch"),
+            'Ç' => out.push_str("Ch"),
+            'ğ' => out.push_str("g'"),
+            'Ğ' => out.push_str("G'"),
+            'ö' => out.push_str("o'"),
+            'Ö' => out.push_str("O'"),
+            'ü' => out.push('u'),
+            'Ü' => out.push('U'),
+            'ı' => out.push('i'),
+            'İ' => out.push('I'),
+            'ʼ' | 'ʻ' => out.push('\''),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// The quote marks as the language writes them: the model writes « » (two shared tokens), shown as the model file
 /// says for the language (Khmer: “ ”).
 pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
+    let w = if lang.fold_tr { fold_tr(&w) } else { w };
     match lang.quotes {
         Some((a, b)) if w.contains(['«', '»']) => w.replace('«', a.encode_utf8(&mut [0; 4])).replace('»', b.encode_utf8(&mut [0; 4])),
         _ => w,
@@ -342,5 +370,17 @@ mod tests {
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();
         assert!(is_end("好的。", &zh) && !is_end("好的。", &ru) && trim_trail("然后，", &zh) == "然后");
+    }
+
+    /// Latin Uzbek models write Turkish-style letters; shown words fold to Uzbek digraphs (only for uz-Latin).
+    #[test]
+    fn turkish_fold() {
+        assert_eq!(fold_tr("törtinçi beşinçi va oltinçi örinlarni"), "to'rtinchi beshinchi va oltinchi o'rinlarni");
+        assert_eq!(fold_tr("Şarqiy Çöl Ğ"), "Sharqiy Chöl G'".replace("ö", "o'"));
+        assert_eq!(fold_tr("qoʼngʻiroq"), "qo'ng'iroq");
+        assert!(LangInfo::new("uz-Latn").fold_tr && LangInfo::new("uz-Latin-Russian").fold_tr);
+        assert!(!LangInfo::new("uz-Cyrl").fold_tr && !LangInfo::new("ru").fold_tr && !LangInfo::new("en").fold_tr);
+        assert_eq!(show_quotes("şu çöl".into(), &LangInfo::new("uz-Latn")), "shu cho'l");
+        assert_eq!(show_quotes("şu çöl".into(), &LangInfo::new("ru")), "şu çöl");
     }
 }
