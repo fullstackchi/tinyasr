@@ -465,6 +465,9 @@ struct AttnProj<'a> {
     h: usize,
     qd: usize,
     pd: usize,
+    /// The whole weights matrix (heads x t x tk) when it is small ([`FULL_MAX`]): scored once and read by all three
+    /// consumers, as before blocking - the blocks re-score per consumer, which costs time on short pieces.
+    full: Option<Vec<f32>>,
 }
 
 impl AttnProj<'_> {
@@ -472,11 +475,16 @@ impl AttnProj<'_> {
         give(self.y);
         give(self.k);
         give(self.p);
+        if let Some(f) = self.full {
+            give(f);
+        }
     }
 }
 
-/// Query rows scored at a time by [`weighted`] (their softmax block is rows x tk).
-const AB: usize = 32;
+/// Weights kept whole up to this many values (8 MiB: a ~14 s piece); larger (long full-context pieces) are scored in row blocks.
+const FULL_MAX: usize = 1 << 21;
+/// Score values per row block of [`weighted`] (rows x tk, at least 32 rows).
+const AB_VALUES: usize = 1 << 15;
 
 impl AttnWeights {
     /// The projections of `x` (t rows): `keys` (cached keys, left x heads*qd) is updated with this chunk's keys.
@@ -496,12 +504,23 @@ impl AttnWeights {
         // projected encodings of relative positions -(left + t - 1) ..= t - 1
         let np = left + 2 * t - 1;
         let p = self.pos.apply(pe, np);
-        AttnProj { y, k, p, masked, t, tk, np, w, qdim, h, qd, pd }
+        let mut proj = AttnProj { y, k, p, masked, t, tk, np, w, qdim, h, qd, pd, full: None };
+        if h * t * tk <= FULL_MAX {
+            let mut out = zeros(h * t * tk);
+            // heads: one task each
+            crate::par::chunks_mut(&mut out, t * tk, h * t * tk * (qd + pd), |hh, o| {
+                let (kh, pt) = attn_prep(&proj, hh);
+                attn_block(&proj, hh, &kh, &pt, 0, t, o);
+                give(pt);
+            });
+            proj.full = Some(out);
+        }
+        proj
     }
 }
 
 /// Head `hh` prepared for block scoring: its keys (tk x qd) and transposed position projections (pd x np).
-fn attn_prep(proj: &AttnProj, hh: usize) -> (Vec<f32>, Vec<f32>) {
+fn attn_prep(proj: &AttnProj, hh: usize) -> (Packed, Vec<f32>) {
     let (qd, pd, tk, np, qdim) = (proj.qd, proj.pd, proj.tk, proj.np, proj.qdim);
     let mut kh = zeros(tk * qd);
     for j in 0..tk {
@@ -513,20 +532,21 @@ fn attn_prep(proj: &AttnProj, hh: usize) -> (Vec<f32>, Vec<f32>) {
             pt[c * np + n] = proj.p[n * proj.h * pd + hh * pd + c];
         }
     }
-    (kh, pt)
+    let packed = Packed::from_rows(&kh, tk, qd);
+    give(kh);
+    (packed, pt)
 }
 
-/// Softmax attention weights (rows x tk) of head `hh` for query rows `r0..r0+rows`, from `kh`/`pt` ([`attn_prep`]).
-/// The same scores, mask and softmax as the materialized matrix, row block by row block.
-fn attn_block(proj: &AttnProj, hh: usize, kh: &[f32], pt: &[f32], r0: usize, rows: usize) -> Vec<f32> {
+/// Softmax attention weights (rows x tk, into `out`) of head `hh` for query rows `r0..r0+rows`, from `kh`/`pt`
+/// ([`attn_prep`]). The same scores, mask and softmax as the materialized matrix, row block by row block.
+fn attn_block(proj: &AttnProj, hh: usize, kh: &Packed, pt: &[f32], r0: usize, rows: usize, out: &mut [f32]) {
     let (qd, pd, tk, t, w, qdim) = (proj.qd, proj.pd, proj.tk, proj.t, proj.w, proj.qdim);
     let mut qh = zeros(rows * qd);
     for i in 0..rows {
         qh[i * qd..(i + 1) * qd].copy_from_slice(&proj.y[(r0 + i) * w + hh * qd..(r0 + i) * w + (hh + 1) * qd]);
     }
-    let mut out = zeros(rows * tk);
     // content scores: Q_h (rows x qd) K_h^T, as one product
-    crate::kernels::gemm_into(&qh, rows, &Packed::from_rows(kh, tk, qd), None, &mut out);
+    crate::kernels::gemm_into(&qh, rows, kh, None, out);
     give(qh);
     // position scores: query i, key j sees relative position row n = t - 1 - i + j; with P_h transposed
     // (pd x np) each query adds pd contiguous runs
@@ -550,7 +570,6 @@ fn attn_block(proj: &AttnProj, hh: usize, kh: &[f32], pt: &[f32], r0: usize, row
         let inv = 1.0 / s;
         row.iter_mut().for_each(|v| *v *= inv);
     }
-    out
 }
 
 /// y += w * x, elementwise.
@@ -622,7 +641,6 @@ fn weighted(proj: &AttnProj, head0: usize, heads: usize, t: usize, v: &[f32], d:
     // heads: one task each
     let per_head = crate::par::map(heads, heads * t * tk * d, |ho| {
         let hh = head0 + ho;
-        let (kh, pt) = attn_prep(proj, hh);
         // values of this head, transposed (d x tk): the right-hand matrix of W_h (t x tk) V_h
         let mut vt = zeros(d * tk);
         for j in 0..tk {
@@ -631,18 +649,24 @@ fn weighted(proj: &AttnProj, head0: usize, heads: usize, t: usize, v: &[f32], d:
             }
         }
         let packed = Packed::from_rows(&vt, d, tk);
+        give(vt);
         let mut o = zeros(t * d);
+        if let Some(full) = &proj.full {
+            crate::kernels::gemm_into(&full[hh * t * tk..(hh + 1) * t * tk], t, &packed, None, &mut o);
+            return o;
+        }
+        let (kh, pt) = attn_prep(proj, hh);
+        let ab = (AB_VALUES / tk).max(32);
+        let mut pr = zeros(ab * tk);
         let mut r0 = 0;
         while r0 < t {
-            let rows = AB.min(t - r0);
-            let pr = attn_block(proj, hh, &kh, &pt, r0, rows);
-            crate::kernels::gemm_into(&pr, rows, &packed, None, &mut o[r0 * d..(r0 + rows) * d]);
-            give(pr);
+            let rows = ab.min(t - r0);
+            attn_block(proj, hh, &kh, &pt, r0, rows, &mut pr[..rows * tk]);
+            crate::kernels::gemm_into(&pr[..rows * tk], rows, &packed, None, &mut o[r0 * d..(r0 + rows) * d]);
             r0 += rows;
         }
-        give(kh);
+        give(pr);
         give(pt);
-        give(vt);
         o
     });
     for (hh, o) in per_head.iter().enumerate() {

@@ -60,13 +60,20 @@ impl<'m, 'a> Transcription<'m, 'a> {
     /// [`crate::Session::new`] (with several, the recognizer picks for each piece). `beam`: beam width of the
     /// decoding ([`crate::DEFAULT_BEAM`]; 1: greedy, fastest).
     pub fn new(m: &'m Models, audio: &'a [f32], langs: &[&str], beam: usize) -> Transcription<'m, 'a> {
-        let a = if audio.len() % FR as usize == 0 {
-            Audio::Borrowed(audio)
+        if audio.len() % FR as usize == 0 {
+            Self::with_audio(m, Audio::Borrowed(audio), langs, beam)
         } else {
-            let mut v = audio.to_vec();
-            v.resize(audio.len().div_ceil(FR as usize) * FR as usize, 0.0);
-            Audio::Owned(v)
-        };
+            Self::from_vec(m, audio.to_vec(), langs, beam)
+        }
+    }
+
+    /// As [`Transcription::new`], taking ownership of the audio (no borrow, no copy beyond frame padding).
+    pub fn from_vec(m: &'m Models, mut audio: Vec<f32>, langs: &[&str], beam: usize) -> Transcription<'m, 'a> {
+        audio.resize(audio.len().div_ceil(FR as usize) * FR as usize, 0.0);
+        Self::with_audio(m, Audio::Owned(audio), langs, beam)
+    }
+
+    fn with_audio(m: &'m Models, a: Audio<'a>, langs: &[&str], beam: usize) -> Transcription<'m, 'a> {
         // speech flags per 40 ms frame, from p > vad_on until p <= vad_off (as live)
         let (vad_on, vad_off) = (m.asr.vad_on, m.asr.vad_off);
         let s = a.get();

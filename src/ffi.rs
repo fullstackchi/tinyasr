@@ -17,11 +17,8 @@ pub struct CSession {
 }
 
 pub struct CFile {
-    // declared after `f`: dropped after it (the transcription borrows this buffer)
-    f: Transcription<'static, 'static>,
     m: &'static Models,
-    #[allow(dead_code)] // kept alive for `f` to borrow
-    audio: Vec<f32>,
+    f: Transcription<'static, 'static>,
     out: Vec<u8>,
 }
 
@@ -373,14 +370,9 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, pcm: *const f32, n: 
     };
     let x = unsafe { samples(pcm, n) };
     let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
-    // the audio is copied into the file object (the caller may free its buffer); the transcription then borrows
-    // that copy (never mutated or reallocated afterwards, and dropped after the transcription)
-    let mut audio = x.to_vec();
-    audio.resize(audio.len().div_ceil(640) * 640, 0.0);
-    // SAFETY: `audio` is moved into the CFile below and lives at least as long as `f`; its buffer is never mutated.
-    let s: &'static [f32] = unsafe { core::mem::transmute(audio.as_slice()) };
-    let f = Transcription::new(m, s, &unsafe { langs(lang_list) }, beam);
-    Box::into_raw(Box::new(CFile { f, m, audio, out: Vec::new() }))
+    // the audio is copied into the file object (the caller may free its buffer)
+    let f = Transcription::from_vec(m, x.to_vec(), &unsafe { langs(lang_list) }, beam);
+    Box::into_raw(Box::new(CFile { m, f, out: Vec::new() }))
 }
 
 #[unsafe(no_mangle)]
