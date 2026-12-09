@@ -154,11 +154,12 @@ impl<'m> Session<'m> {
             return Vec::new();
         }
         self.pending.extend_from_slice(x);
-        let n = self.pending.len() / FR as usize * FR as usize;
-        let frames: Vec<f32> = self.pending.drain(..n).collect();
-        for f in frames.chunks_exact(FR as usize) {
+        let buf = core::mem::take(&mut self.pending);
+        let n = buf.len() / FR as usize * FR as usize;
+        for f in buf[..n].chunks_exact(FR as usize) {
             self.frame(f);
         }
+        self.pending.extend_from_slice(&buf[n..]);
         core::mem::take(&mut self.ev)
     }
 
@@ -240,6 +241,12 @@ impl<'m> Session<'m> {
     /// Keep only the audio a re-decode can still need (open region + left context).
     fn trim(&mut self) {
         let keep = (self.open0 - CTX).max(0);
+        self.trim_to(keep);
+    }
+
+    /// Drop kept audio (and stream tokens) before sample `keep` (frame aligned down). Used by [`Session::trim`] and
+    /// to bound the buffer however long the stream runs with no speech in the open turn.
+    fn trim_to(&mut self, keep: i64) {
         let k = ((keep - self.aud0) / FR).max(0) as usize;
         let k = k.min(self.aud.len() / FR as usize);
         self.aud.drain(..k * FR as usize);
@@ -248,9 +255,18 @@ impl<'m> Session<'m> {
         // stream tokens before that too, up to a word start (the words after it come out the same)
         let first = |t: &Token| self.h0 + t.frame as i64 * FR >= keep;
         let word = |t: &Token| self.m.asr.pieces.get(t.id as usize).is_some_and(|p| p.starts_with('▁'));
-        if let Some(j) = self.stoks.iter().position(first).and_then(|i| (1..=i).rev().find(|&j| word(&self.stoks[j]))) {
-            self.stoks.drain(..j);
-            self.ntok = self.ntok.saturating_sub(j);
+        match self.stoks.iter().position(first) {
+            Some(i) => {
+                if let Some(j) = (1..=i).rev().find(|&j| word(&self.stoks[j])) {
+                    self.stoks.drain(..j);
+                    self.ntok = self.ntok.saturating_sub(j);
+                }
+            }
+            None => {
+                // every stream token is before `keep`: none can be shown or re-decoded any more
+                self.ntok = self.ntok.saturating_sub(self.stoks.len());
+                self.stoks.clear();
+            }
         }
     }
 
@@ -592,6 +608,16 @@ impl<'m> Session<'m> {
             && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
         {
             self.redecode(false);
+        }
+        // Bound the kept audio however long the stream runs. `trim` on a freeze covers an open sentence; with no
+        // speech in the open turn (`spoke` false: before the first word and after a sentence end) only the last few
+        // seconds can still be read - the end-of-turn head reads at most its last 30 s, and a re-decode compresses
+        // any leading silence to 1 s either way - so older audio is dropped instead of growing with the recording.
+        if self.aud.len() > 40 * SR as usize {
+            let keep = if self.spoke { (self.open0 - CTX).max(0) } else { (self.pos - 8 * SR).max(0) };
+            if keep > self.aud0 {
+                self.trim_to(keep);
+            }
         }
         self.display();
     }

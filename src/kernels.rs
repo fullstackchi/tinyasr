@@ -2158,6 +2158,8 @@ fn widen8_plain(int4: bool, w: &[u8], s: &[f32], k: usize, g: usize, out: &mut [
 /// weight widened to q * scale (the dequantized f32 matrix, same results as `Packed`); few rows (decoding): the sums of
 /// a * q scaled once per output (equal up to float rounding). For layers where activation
 /// quantization would cost accuracy (the joiner's output, the front end's projection).
+/// Also int4 weights packed two per byte with one scale per `group` columns ([`QuantF::new4`], only the f32
+/// product: half the memory of int8, the same widening).
 pub struct QuantF {
     pub n: usize,
     pub k: usize,
@@ -2165,6 +2167,8 @@ pub struct QuantF {
     s: Vec<f32>, // ceil(n / NR) * NR
     /// The weights for the integer kernels instead (then `q`, `s` are empty): see `QuantF::new`.
     wide: Option<Quant>,
+    /// int4 codes (n x k, two per byte, low nibble first) and their per-(row, group) scales: `new4` only.
+    q4: Option<(Vec<u8>, Vec<f32>, usize)>,
 }
 
 impl QuantF {
@@ -2181,7 +2185,7 @@ impl QuantF {
     /// `wide`: for the integer kernels (see `new`); else multiplied in f32.
     fn new_as(n: usize, k: usize, wide: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
         if wide {
-            return QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: Some(Quant::new(n, k, k, false, code, |j, _| scale(j))) };
+            return QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: Some(Quant::new(n, k, k, false, code, |j, _| scale(j))), q4: None };
         }
         let mut q = vec![0i8; n.div_ceil(NR) * k * NR];
         let mut s = vec![0f32; n.div_ceil(NR) * NR];
@@ -2192,13 +2196,77 @@ impl QuantF {
             }
             s[j] = scale(j);
         }
-        QuantF { n, k, q, s, wide: None }
+        QuantF { n, k, q, s, wide: None, q4: None }
+    }
+
+    /// int4 codes (-8..=7) with one scale per (row, group of `group` columns; `group` divides k), multiplied in f32
+    /// like `new` without `wide`: half the memory of the int8 form.
+    pub fn new4(n: usize, k: usize, group: usize, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> QuantF {
+        assert!(group > 0 && k % group == 0);
+        let ng = k / group;
+        let mut q = vec![0u8; (n * k).div_ceil(2)];
+        let mut s = vec![0f32; n * ng];
+        for j in 0..n {
+            for p in 0..k {
+                let nib = (code(j, p) + 8) as u8 & 15;
+                let i = j * k + p;
+                if i % 2 == 0 {
+                    q[i / 2] |= nib;
+                } else {
+                    q[i / 2] |= nib << 4;
+                }
+            }
+            for g in 0..ng {
+                s[j * ng + g] = scale(j, g);
+            }
+        }
+        QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: None, q4: Some((q, s, group)) }
     }
 
     fn gemm(&self, a: &[f32], m: usize, bias: Option<&[f32]>) -> Vec<f32> {
         assert!(a.len() >= m * self.k);
         if let Some(w) = &self.wide {
             return w.gemm_wide(a, m, bias);
+        }
+        if let Some((q, s, group)) = &self.q4 {
+            // int4 widened in f32, one scale per (row, group): out = sum_g scale_g * sum_{p in g} a_p * code_p
+            let (n, k) = (self.n, self.k);
+            let ng = k / group;
+            let code = |j: usize, p: usize| -> f32 {
+                let i = j * k + p;
+                let nib = if i % 2 == 0 { q[i / 2] & 15 } else { q[i / 2] >> 4 };
+                (nib as i8 - 8) as f32
+            };
+            const COLS: usize = 256; // output columns per task
+            let blocks = crate::par::map(n.div_ceil(COLS), m * n * k, |blk| {
+                let j0 = blk * COLS;
+                let j1 = (j0 + COLS).min(n);
+                let mut o = vec![0.0f32; m * (j1 - j0)];
+                for j in j0..j1 {
+                    for r in 0..m {
+                        let ar = &a[r * k..(r + 1) * k];
+                        let mut acc = 0.0f32;
+                        for g in 0..ng {
+                            let mut sum = 0.0f32;
+                            for p in g * group..(g + 1) * group {
+                                sum += ar[p] * code(j, p);
+                            }
+                            acc += sum * s[j * ng + g];
+                        }
+                        o[r * (j1 - j0) + (j - j0)] = acc + bias.map_or(0.0, |b| b[j]);
+                    }
+                }
+                o
+            });
+            let mut out = vec![0.0f32; m * n];
+            for (blk, o) in blocks.iter().enumerate() {
+                let j0 = blk * COLS;
+                let w = o.len() / m;
+                for r in 0..m {
+                    out[r * n + j0..r * n + j0 + w].copy_from_slice(&o[r * w..(r + 1) * w]);
+                }
+            }
+            return out;
         }
         let mut out = vec![0.0; m * self.n];
         if m <= 8 {
@@ -3932,6 +4000,24 @@ mod tests {
                 } else {
                     assert!((g - w).abs() < 1e-5 * (1.0 + w.abs()) * k as f32, "{g} vs {w}");
                 }
+            }
+        }
+    }
+
+    /// `QuantF::new4` (int4 codes, per-group scales) matches the dense f32 product of the dequantized matrix.
+    #[test]
+    fn quantf4_matches_f32() {
+        let mut seed = 11;
+        for &(m, n, k, g) in &[(1, 37, 64, 64), (4, 16, 512, 64), (3, 5, 512, 32), (9, 33, 128, 64)] {
+            let codes: Vec<i8> = (0..n * k).map(|_| (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8).collect();
+            let sc: Vec<f32> = (0..n * (k / g)).map(|_| 0.01 + rnd(&mut seed).abs()).collect();
+            let q = QuantF::new4(n, k, g, |j, p| codes[j * k + p], |j, c| sc[j * (k / g) + c]);
+            let dense: Vec<f32> = (0..n * k).map(|i| codes[i] as f32 * sc[(i / k) * (k / g) + (i % k) / g]).collect();
+            let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+            let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+            let (got, want) = (q.gemm(&a, m, Some(&bias)), gemm(&a, m, &Packed::from_rows(&dense, n, k), Some(&bias)));
+            for (gv, w) in got.iter().zip(&want) {
+                assert!((gv - w).abs() < 1e-4 * (1.0 + w.abs()) * k as f32, "{gv} vs {w}");
             }
         }
     }

@@ -43,8 +43,9 @@ mod imp {
 
     /// Smaller buffers are the allocator's business (values).
     const MIN: usize = 4096;
-    /// Values kept at most (12 MiB).
-    const CAP: usize = 3 << 20;
+    /// Values kept at most (1 MiB): bounded retention, so the pool adds little to the peak of a pass (at 12 MiB
+    /// it held ~11 MB of freed buffers through the pass while live ones were allocated).
+    const CAP: usize = 1 << 18;
 
     struct Pool {
         free: Vec<Vec<f32>>,

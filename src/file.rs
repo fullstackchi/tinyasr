@@ -20,10 +20,27 @@ use crate::{Models, Word, allowed};
 /// Frames of silence that end a sentence.
 const LONG: usize = 75;
 
-/// Recognition of a whole recording; an iterator over its pieces' final words, in order.
-pub struct Transcription<'m> {
+/// The recording's audio: the caller's slice as given (no copy), or an owned padded copy when its length is not a
+/// whole number of frames. Either way the length is a multiple of FR frames, as the piece cutting assumes.
+enum Audio<'a> {
+    Borrowed(&'a [f32]),
+    Owned(Vec<f32>),
+}
+
+impl Audio<'_> {
+    fn get(&self) -> &[f32] {
+        match self {
+            Audio::Borrowed(a) => a,
+            Audio::Owned(a) => a,
+        }
+    }
+}
+
+/// Recognition of a whole recording; an iterator over its pieces' final words, in order. The audio is not copied: it
+/// must outlive the transcription (unless its length needs frame padding, when a padded copy is made instead).
+pub struct Transcription<'m, 'a> {
     m: &'m Models,
-    audio: Vec<f32>, // whole frames
+    audio: Audio<'a>, // whole frames
     vf: Vec<bool>,
     lang: usize,
     langs: Vec<usize>, // places among the model's languages; the recognizer picks among them for each piece
@@ -37,20 +54,28 @@ pub struct Transcription<'m> {
     eof: bool,
 }
 
-impl<'m> Transcription<'m> {
-    /// `audio`: 16 kHz. `langs`: as for [`crate::Session::new`] (with several, the recognizer picks for each piece).
-    /// `beam`: beam width of the decoding ([`crate::DEFAULT_BEAM`]; 1: greedy, fastest).
-    pub fn new(m: &'m Models, audio: &[f32], langs: &[&str], beam: usize) -> Transcription<'m> {
-        let mut a = audio.to_vec();
-        a.resize(a.len().div_ceil(FR as usize) * FR as usize, 0.0);
+impl<'m, 'a> Transcription<'m, 'a> {
+    /// `audio`: 16 kHz, kept by reference (not copied) and must outlive the transcription; its length need not be a
+    /// whole number of 40 ms frames (then a zero-padded copy is kept instead). `langs`: as for
+    /// [`crate::Session::new`] (with several, the recognizer picks for each piece). `beam`: beam width of the
+    /// decoding ([`crate::DEFAULT_BEAM`]; 1: greedy, fastest).
+    pub fn new(m: &'m Models, audio: &'a [f32], langs: &[&str], beam: usize) -> Transcription<'m, 'a> {
+        let a = if audio.len() % FR as usize == 0 {
+            Audio::Borrowed(audio)
+        } else {
+            let mut v = audio.to_vec();
+            v.resize(audio.len().div_ceil(FR as usize) * FR as usize, 0.0);
+            Audio::Owned(v)
+        };
         // speech flags per 40 ms frame, from p > vad_on until p <= vad_off (as live)
         let (vad_on, vad_off) = (m.asr.vad_on, m.asr.vad_off);
-        let mut vf = Vec::with_capacity(a.len() / FR as usize);
+        let s = a.get();
+        let mut vf = Vec::with_capacity(s.len() / FR as usize);
         let (mut st, mut on, mut done) = (VadState::new(), false, 0);
-        for f in 0..a.len() / FR as usize {
+        for f in 0..s.len() / FR as usize {
             let end = (f + 1) * FR as usize;
             while done + CHUNK <= end {
-                let p = m.vad.chunk(&mut st, &a[done..done + CHUNK]);
+                let p = m.vad.chunk(&mut st, &s[done..done + CHUNK]);
                 on = p > vad_on || (on && p > vad_off);
                 done += CHUNK;
             }
@@ -70,7 +95,7 @@ impl<'m> Transcription<'m> {
 
     /// Audio length (s).
     pub fn duration(&self) -> f32 {
-        self.audio.len() as f32 / SR as f32
+        self.audio.get().len() as f32 / SR as f32
     }
 
     /// Where the next piece starts (s): progress.
@@ -90,7 +115,7 @@ impl<'m> Transcription<'m> {
     }
 }
 
-impl Iterator for Transcription<'_> {
+impl Iterator for Transcription<'_, '_> {
     type Item = Vec<Word>;
 
     fn next(&mut self) -> Option<Vec<Word>> {
@@ -115,7 +140,7 @@ impl Iterator for Transcription<'_> {
     }
 }
 
-impl Transcription<'_> {
+impl Transcription<'_, '_> {
     fn next_here(&mut self) -> Option<Vec<Word>> {
         let n = self.vf.len();
         // one language: when the end-of-turn head ends the sentence, the piece is decoded from the encoder output the
@@ -138,7 +163,7 @@ impl Transcription<'_> {
                 if quiet == 6 && self.m.asr.has_head() && self.vf[b..(b + 6).min(n)].iter().all(|v| !v) {
                     let p = if share && self.ctx == 0 {
                         // the turn as a decoding hears it (long silences cut), up to this point of the pause
-                        let (mut x, map) = compress(&self.audio[self.open0 * FR as usize..b * FR as usize], &self.vf[self.open0..b], self.open0 as i64);
+                        let (mut x, map) = compress(&self.audio.get()[self.open0 * FR as usize..b * FR as usize], &self.vf[self.open0..b], self.open0 as i64);
                         x.truncate(map.len() * FR as usize);
                         let e = self.m.asr.encode_audio(&x, self.lang);
                         let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
@@ -149,7 +174,7 @@ impl Transcription<'_> {
                         p
                     } else {
                         let from = self.open0.max(b.saturating_sub(750));
-                        self.m.eou(&self.audio[from * FR as usize..b * FR as usize], self.lang)
+                        self.m.eou(&self.audio.get()[from * FR as usize..b * FR as usize], self.lang)
                     };
                     if p.is_some_and(|p| p > 0.5) {
                         b = (b + 6).min(n);
@@ -165,7 +190,7 @@ impl Transcription<'_> {
             let (tk, picked, map) = match pre {
                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false), Some(self.lang), map),
                 None => {
-                    let (x, map) = compress(&self.audio[a * FR as usize..b * FR as usize], &self.vf[a..b], a as i64);
+                    let (x, map) = compress(&self.audio.get()[a * FR as usize..b * FR as usize], &self.vf[a..b], a as i64);
                     let (tk, picked) = self.m.full(&x, &self.langs, self.beam, false);
                     (tk, picked, map)
                 }
@@ -193,7 +218,7 @@ impl Transcription<'_> {
                     // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
                     // finished, "..." if not
                     let from = self.open0.max(b.saturating_sub(750));
-                    let mut turn = self.audio[from * FR as usize..b * FR as usize].to_vec();
+                    let mut turn = self.audio.get()[from * FR as usize..b * FR as usize].to_vec();
                     turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
                     if let (Some(p), Some(w)) = (self.m.eou(&turn, self.lang), ws.last_mut()) {
                         w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);

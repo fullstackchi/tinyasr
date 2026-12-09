@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use crate::compat::F32Ext;
 use crate::fbank::{BINS, Fbank};
 use crate::pool::{copy, give, zeros};
-use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, ln, sigmoid, tanh};
+use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, ln, sigmoid, tanh};
 use alloc::format;
 
 // ---------------------------------------------------------------------------------------------- weights
@@ -447,11 +447,42 @@ struct AttnWeights {
     pd: usize,
 }
 
+/// The attention projections of one layer pass, computed once by [`AttnWeights::project`]: the input projection
+/// `y` (queries, keys and position queries per row), every key `k` (left cache + this chunk), the projected
+/// relative-position encodings `p`, and the mask. The score matrix (heads x t x tk) is never materialized: each
+/// consumer asks for its rows in blocks ([`attn_block`]), so the attention memory grows with t, not with t * tk -
+/// a 20 s full-context piece no longer needs its ~16 MB (stack 0) weights buffer, and a long turn stays flat.
+struct AttnProj<'a> {
+    y: Vec<f32>,
+    k: Vec<f32>,
+    p: Vec<f32>,
+    masked: &'a [bool],
+    t: usize,
+    tk: usize,
+    np: usize,
+    w: usize, // y row width
+    qdim: usize,
+    h: usize,
+    qd: usize,
+    pd: usize,
+}
+
+impl AttnProj<'_> {
+    fn give(self) {
+        give(self.y);
+        give(self.k);
+        give(self.p);
+    }
+}
+
+/// Query rows scored at a time by [`weighted`] (their softmax block is rows x tk).
+const AB: usize = 32;
+
 impl AttnWeights {
-    /// Attention weights heads x t x (left + t). `keys`: cached keys (left x heads*qd), updated.
-    /// `masked`: key slots to ignore (len left + t).
-    /// `pe`: encodings of the relative positions -(left + t - 1) ..= t - 1 (`rel_pes`, the same for every layer).
-    fn apply(&self, x: &[f32], t: usize, keys: Option<&mut Vec<f32>>, left: usize, masked: &[bool], pe: &[f32]) -> Vec<f32> {
+    /// The projections of `x` (t rows): `keys` (cached keys, left x heads*qd) is updated with this chunk's keys.
+    /// `masked`: key slots to ignore (len left + t). `pe`: encodings of the relative positions
+    /// -(left + t - 1) ..= t - 1 (`rel_pes`, the same for every layer).
+    fn project<'a>(&self, x: &[f32], t: usize, keys: Option<&mut Vec<f32>>, left: usize, masked: &'a [bool], pe: &[f32]) -> AttnProj<'a> {
         let (h, qd, pd) = (self.heads, self.qd, self.pd);
         let y = self.in_proj.apply(x, t);
         let w = y.len() / t;
@@ -465,49 +496,61 @@ impl AttnWeights {
         // projected encodings of relative positions -(left + t - 1) ..= t - 1
         let np = left + 2 * t - 1;
         let p = self.pos.apply(pe, np);
-        let mut out = zeros(h * t * tk);
-        // heads: one task each
-        crate::par::chunks_mut(&mut out, t * tk, h * t * tk * (qd + pd), |hh, out| {
-            let (mut qh, mut kh, mut pt) = (zeros(t * qd), zeros(tk * qd), zeros(pd * np));
-            // content scores: Q_h (t x qd) K_h^T, as one product
-            for i in 0..t {
-                qh[i * qd..(i + 1) * qd].copy_from_slice(&y[i * w + hh * qd..i * w + (hh + 1) * qd]);
-            }
-            for j in 0..tk {
-                kh[j * qd..(j + 1) * qd].copy_from_slice(&k[j * qdim + hh * qd..j * qdim + (hh + 1) * qd]);
-            }
-            // into this head's rows of the weights (no copy of its own)
-            crate::kernels::gemm_into(&qh, t, &Packed::from_rows(&kh, tk, qd), None, out);
-            // position scores: query i, key j sees relative position row n = t - 1 - i + j; with P_h transposed
-            // (pd x np) each query adds pd contiguous runs
-            for n in 0..np {
-                for c in 0..pd {
-                    pt[c * np + n] = p[n * h * pd + hh * pd + c];
-                }
-            }
-            for i in 0..t {
-                let row = &mut out[i * tk..(i + 1) * tk];
-                let n0 = t - 1 - i;
-                for c in 0..pd {
-                    let pq = y[i * w + 2 * qdim + hh * pd + c];
-                    row.iter_mut().zip(&pt[c * np + n0..c * np + n0 + tk]).for_each(|(r, v)| *r += pq * v);
-                }
-                for (r, &m) in row.iter_mut().zip(masked) {
-                    if m {
-                        *r = -1000.0;
-                    }
-                }
-                let m = row.iter().cloned().fold(f32::MIN, f32::max);
-                crate::kernels::map(row, |v| exp(v - m));
-                let s = row.iter().fold(0.0, |s, v| s + v);
-                let inv = 1.0 / s;
-                row.iter_mut().for_each(|v| *v *= inv);
-            }
-            [qh, kh, pt].into_iter().for_each(give);
-        });
-        [y, k, p].into_iter().for_each(give);
-        out
+        AttnProj { y, k, p, masked, t, tk, np, w, qdim, h, qd, pd }
     }
+}
+
+/// Head `hh` prepared for block scoring: its keys (tk x qd) and transposed position projections (pd x np).
+fn attn_prep(proj: &AttnProj, hh: usize) -> (Vec<f32>, Vec<f32>) {
+    let (qd, pd, tk, np, qdim) = (proj.qd, proj.pd, proj.tk, proj.np, proj.qdim);
+    let mut kh = zeros(tk * qd);
+    for j in 0..tk {
+        kh[j * qd..(j + 1) * qd].copy_from_slice(&proj.k[j * qdim + hh * qd..j * qdim + (hh + 1) * qd]);
+    }
+    let mut pt = zeros(pd * np);
+    for n in 0..np {
+        for c in 0..pd {
+            pt[c * np + n] = proj.p[n * proj.h * pd + hh * pd + c];
+        }
+    }
+    (kh, pt)
+}
+
+/// Softmax attention weights (rows x tk) of head `hh` for query rows `r0..r0+rows`, from `kh`/`pt` ([`attn_prep`]).
+/// The same scores, mask and softmax as the materialized matrix, row block by row block.
+fn attn_block(proj: &AttnProj, hh: usize, kh: &[f32], pt: &[f32], r0: usize, rows: usize) -> Vec<f32> {
+    let (qd, pd, tk, t, w, qdim) = (proj.qd, proj.pd, proj.tk, proj.t, proj.w, proj.qdim);
+    let mut qh = zeros(rows * qd);
+    for i in 0..rows {
+        qh[i * qd..(i + 1) * qd].copy_from_slice(&proj.y[(r0 + i) * w + hh * qd..(r0 + i) * w + (hh + 1) * qd]);
+    }
+    let mut out = zeros(rows * tk);
+    // content scores: Q_h (rows x qd) K_h^T, as one product
+    crate::kernels::gemm_into(&qh, rows, &Packed::from_rows(kh, tk, qd), None, &mut out);
+    give(qh);
+    // position scores: query i, key j sees relative position row n = t - 1 - i + j; with P_h transposed
+    // (pd x np) each query adds pd contiguous runs
+    let np = proj.np;
+    for li in 0..rows {
+        let i = r0 + li;
+        let row = &mut out[li * tk..(li + 1) * tk];
+        let n0 = t - 1 - i;
+        for c in 0..pd {
+            let pq = proj.y[i * w + 2 * qdim + hh * pd + c];
+            row.iter_mut().zip(&pt[c * np + n0..c * np + n0 + tk]).for_each(|(r, v)| *r += pq * v);
+        }
+        for (r, &m) in row.iter_mut().zip(proj.masked) {
+            if m {
+                *r = -1000.0;
+            }
+        }
+        let m = row.iter().cloned().fold(f32::MIN, f32::max);
+        crate::kernels::map(row, |v| exp(v - m));
+        let s = row.iter().fold(0.0, |s, v| s + v);
+        let inv = 1.0 / s;
+        row.iter_mut().for_each(|v| *v *= inv);
+    }
+    out
 }
 
 /// y += w * x, elementwise.
@@ -569,12 +612,17 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     t
 }
 
-/// out (t x heads*d): per head, weights (t x tk) times values (tk x heads*d, head slice).
-fn weighted(wts: &[f32], heads: usize, t: usize, tk: usize, v: &[f32], d: usize) -> Vec<f32> {
+/// out (t x heads*d): per head, weights (t x tk) times values (tk x heads*d, head slice). The weights are scored
+/// in row blocks ([`attn_block`]) and applied at once - never stored whole. `head0`: the first attention head used
+/// (output head h reads attention head head0 + h; the nonlinear attention reads head 0 alone).
+fn weighted(proj: &AttnProj, head0: usize, heads: usize, t: usize, v: &[f32], d: usize) -> Vec<f32> {
+    let tk = proj.tk;
     let vd = v.len() / tk;
     let mut out = zeros(t * heads * d);
     // heads: one task each
-    let per_head = crate::par::map(heads, heads * t * tk * d, |hh| {
+    let per_head = crate::par::map(heads, heads * t * tk * d, |ho| {
+        let hh = head0 + ho;
+        let (kh, pt) = attn_prep(proj, hh);
         // values of this head, transposed (d x tk): the right-hand matrix of W_h (t x tk) V_h
         let mut vt = zeros(d * tk);
         for j in 0..tk {
@@ -582,7 +630,18 @@ fn weighted(wts: &[f32], heads: usize, t: usize, tk: usize, v: &[f32], d: usize)
                 vt[c * tk + j] = v[j * vd + hh * d + c];
             }
         }
-        let o = gemm(&wts[hh * t * tk..(hh + 1) * t * tk], t, &Packed::from_rows(&vt, d, tk), None);
+        let packed = Packed::from_rows(&vt, d, tk);
+        let mut o = zeros(t * d);
+        let mut r0 = 0;
+        while r0 < t {
+            let rows = AB.min(t - r0);
+            let pr = attn_block(proj, hh, &kh, &pt, r0, rows);
+            crate::kernels::gemm_into(&pr, rows, &packed, None, &mut o[r0 * d..(r0 + rows) * d]);
+            give(pr);
+            r0 += rows;
+        }
+        give(kh);
+        give(pt);
         give(vt);
         o
     });
@@ -603,10 +662,10 @@ struct SelfAttn {
 
 impl SelfAttn {
     /// x += SelfAttn(x).
-    fn add_to(&self, x: &mut [f32], t: usize, wts: &[f32], tk: usize, cache: Option<&mut Vec<f32>>) {
+    fn add_to(&self, x: &mut [f32], t: usize, proj: &AttnProj, cache: Option<&mut Vec<f32>>) {
         let v = cat_cache(cache, self.inp.apply(x, t));
         let d = self.inp.n() / self.heads;
-        let o = weighted(wts, self.heads, t, tk, &v, d);
+        let o = weighted(proj, 0, self.heads, t, &v, d);
         let k = o.len() / t;
         add_rows(x, t, t * k * self.out.n(), |_, r0, r| self.out.apply(&o[r0 * k..(r0 + r) * k], r));
         give(v);
@@ -621,8 +680,8 @@ struct NonlinAttn {
 }
 
 impl NonlinAttn {
-    /// x += NonlinAttn(x). Uses head 0 of the attention weights.
-    fn add_to(&self, x: &mut [f32], t: usize, wts: &[f32], tk: usize, cache: Option<&mut Vec<f32>>) {
+    /// x += NonlinAttn(x). Uses head 0 of the attention projections.
+    fn add_to(&self, x: &mut [f32], t: usize, proj: &AttnProj, cache: Option<&mut Vec<f32>>) {
         let hid = self.hid;
         let z = self.inp.apply(x, t);
         let mut xs = zeros(t * hid);
@@ -637,7 +696,7 @@ impl NonlinAttn {
             });
         });
         let xs = cat_cache(cache, xs);
-        let o = weighted(&wts[..t * tk], 1, t, tk, &xs, hid);
+        let o = weighted(proj, 0, 1, t, &xs, hid);
         add_rows(x, t, t * hid * self.out.n(), |_, r0, r| {
             let mut ob = copy(&o[r0 * hid..(r0 + r) * hid]);
             for (i, row) in ob.chunks_exact_mut(hid).enumerate() {
@@ -752,7 +811,6 @@ struct Layer {
 impl Layer {
     fn forward(&self, x: &mut Vec<f32>, t: usize, st: Option<&mut LayerState>, left: usize, masked: &[bool], pe: &[f32]) {
         let orig = copy(x);
-        let tk = left + t;
         let (mut key, mut nl, mut v1, mut v2, mut c1, mut c2) = (None, None, None, None, None, None);
         if let Some(s) = st {
             key = Some(&mut s.key);
@@ -762,16 +820,16 @@ impl Layer {
             c1 = Some(&mut s.conv1);
             c2 = Some(&mut s.conv2);
         }
-        let w = self.attn.apply(x, t, key, left, masked, pe);
+        let proj = self.attn.project(x, t, key, left, masked, pe);
         self.ff1.add_to(x, t);
-        self.nonlin.add_to(x, t, &w, tk, nl);
-        self.sa1.add_to(x, t, &w, tk, v1);
+        self.nonlin.add_to(x, t, &proj, nl);
+        self.sa1.add_to(x, t, &proj, v1);
         self.conv1.add_to(x, t, c1);
         self.ff2.add_to(x, t);
         let d = x.len() / t;
         let rb = crate::par::block_rows(t, RB);
         crate::par::chunks_mut(x, rb * d, 8 * t * d, |b, xo| bypass(&orig[b * rb * d..b * rb * d + xo.len()], xo, &self.bypass_mid));
-        self.sa2.add_to(x, t, &w, tk, v2);
+        self.sa2.add_to(x, t, &proj, v2);
         self.conv2.add_to(x, t, c2);
         self.ff3.add_to(x, t);
         crate::par::chunks_mut(x, rb * d, 8 * t * d, |b, xo| {
@@ -779,7 +837,7 @@ impl Layer {
             bypass(&orig[b * rb * d..b * rb * d + xo.len()], xo, &self.bypass);
         });
         give(orig);
-        give(w);
+        proj.give();
     }
 }
 
@@ -1093,10 +1151,12 @@ impl Lstm {
     }
 }
 
-/// The decoder's token embeddings (vocabulary x d): f32, or int8 rows with one scale each (as in the file).
+/// The decoder's token embeddings (vocabulary x d): f32, int8 rows with one scale each, or int4 codes packed two
+/// per byte with one scale per `group` columns (as in the file).
 enum Emb {
     F32(Vec<f32>, usize),
     I8 { q: Vec<i8>, s: Vec<f32>, d: usize },
+    I4 { q: Vec<u8>, s: Vec<f32>, d: usize, group: usize },
 }
 
 impl Emb {
@@ -1106,6 +1166,16 @@ impl Emb {
         match self {
             Emb::F32(v, d) => v[id * d..(id + 1) * d].to_vec(),
             Emb::I8 { q, s, d } => q[id * d..(id + 1) * d].iter().map(|&c| c as f32 * s[id]).collect(),
+            Emb::I4 { q, s, d, group } => {
+                let ng = d / group;
+                (0..*d)
+                    .map(|c| {
+                        let i = id * d + c;
+                        let nib = if i % 2 == 0 { q[i / 2] & 15 } else { q[i / 2] >> 4 };
+                        (nib as i8 - 8) as f32 * s[id * ng + c / group]
+                    })
+                    .collect()
+            }
         }
     }
 }
@@ -1462,6 +1532,13 @@ impl Model {
                 s: (0..dd[0]).map(|r| q.scale(r, 0)).collect(),
                 d: dec_dim,
             },
+            // int4 rows (padded row = dec_dim, groups tiling it): the packed codes and per-group scales as in the file
+            Data::Int(q) if q.bits == 4 && q.row == dec_dim && q.group > 0 && dec_dim % q.group == 0 => Emb::I4 {
+                q: q.raw.to_vec(),
+                s: q.scale.clone(),
+                d: dec_dim,
+                group: q.group,
+            },
             data => Emb::F32(data.f32(&dd), dec_dim),
         };
         let dec_conv2_k = if w.cfg.contains_key("dec_conv2_k") { w.c("dec_conv2_k", 0, 16)? } else { 0 };
@@ -1507,10 +1584,16 @@ impl Model {
         if vocab == 0 || jd[1..].iter().product::<usize>() != jdim || shared + size == 0 || shared + n * size > vocab || vocab > dd[0] {
             return Err(SHAPE);
         }
-        // int8 rows stay int8 (multiplied in f32: `QuantF`)
+        // int8 rows stay int8 and int4 rows (groups tiling the row) stay int4, both multiplied in f32 (`QuantF`)
+        enum Jw<'x> {
+            I8(Ints<'x>),
+            I4(Ints<'x>),
+            F32(Vec<f32>),
+        }
         let jw = match jdata {
-            Data::Int(q) if q.per_row(jdim) => Ok(q),
-            data => Err(data.f32(&jd)),
+            Data::Int(q) if q.per_row(jdim) => Jw::I8(q),
+            Data::Int(q) if q.bits == 4 && q.row == jdim && q.group > 0 && jdim % q.group == 0 => Jw::I4(q),
+            data => Jw::F32(data.f32(&jd)),
         };
         let jb = w.vec("joiner.output_linear.bias", vocab)?;
         let (shared, size) = (shared as u32, size as u32);
@@ -1533,8 +1616,9 @@ impl Model {
                     ids.retain(|&i| !w.pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
                 }
                 let lw = match &jw {
-                    Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
-                    Err(jw) => {
+                    Jw::I8(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
+                    Jw::I4(q) => Weight::I8(QuantF::new4(ids.len(), jdim, q.group, |j, p| q.code(ids[j] as usize, p), |j, g| q.scale(ids[j] as usize, g * q.group))),
+                    Jw::F32(jw) => {
                         let mut rows = Vec::with_capacity(ids.len() * jdim);
                         for &i in &ids {
                             rows.extend_from_slice(&jw[i as usize * jdim..(i as usize + 1) * jdim]);
@@ -1599,7 +1683,19 @@ impl Model {
 
     /// Stacks + output combination: x (t x dim0) at 50 Hz -> (ceil(t / 2) x 512) at 25 Hz.
     fn encode(&self, x: Vec<f32>, t: usize, mut states: Option<&mut [Vec<LayerState>]>, masked: &[bool]) -> (Vec<f32>, usize) {
-        let mut outs: Vec<Vec<f32>> = Vec::new();
+        // full-dim output pieces: the last stack, then the extra channels of earlier, wider stacks - only these
+        // stacks' outputs are kept (the rest are read by the next stack and dropped)
+        let last = self.stacks.len() - 1;
+        let mut pieces = vec![(last, 0, self.stacks[last].dim)];
+        let mut od = self.stacks[last].dim;
+        for i in (0..last).rev() {
+            let d = self.stacks[i].dim;
+            if d > od {
+                pieces.push((i, od, d));
+                od = d;
+            }
+        }
+        let mut outs: Vec<Option<Vec<f32>>> = (0..self.stacks.len()).map(|_| None).collect();
         let mut cur = x;
         let mut cd = self.stacks[0].dim;
         let left = if states.is_some() { self.left } else { 0 };
@@ -1616,17 +1712,8 @@ impl Model {
             }
             let ls = states.as_deref_mut().map(|all| &mut all[s][..]);
             st.forward(&mut cur, t, ls, left, masked, self.pos_dim);
-            outs.push(copy(&cur));
-        }
-        // full-dim output: the last stack, then the extra channels of earlier, wider stacks
-        let last = self.stacks.len() - 1;
-        let mut pieces = vec![(last, 0, self.stacks[last].dim)];
-        let mut od = self.stacks[last].dim;
-        for i in (0..last).rev() {
-            let d = self.stacks[i].dim;
-            if d > od {
-                pieces.push((i, od, d));
-                od = d;
+            if pieces.iter().any(|&(ps, _, _)| ps == s) {
+                outs[s] = Some(copy(&cur));
             }
         }
         let mut full = zeros(t * od);
@@ -1634,14 +1721,14 @@ impl Model {
             let mut o = 0;
             for &(s, a, b) in &pieces {
                 let sd = self.stacks[s].dim;
-                full[i * od + o..i * od + o + b - a].copy_from_slice(&outs[s][i * sd + a..i * sd + b]);
+                full[i * od + o..i * od + o + b - a].copy_from_slice(&outs[s].as_ref().expect("kept piece")[i * sd + a..i * sd + b]);
                 o += b - a;
             }
         }
         let r = downsample(&full, t, od, &self.out_down);
         give(full);
         give(cur);
-        outs.into_iter().for_each(give);
+        outs.into_iter().flatten().for_each(give);
         r
     }
 
