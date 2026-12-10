@@ -29,50 +29,10 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `en-ru-uk` (63M) | 30.2 MiB | English | 7.62 / 10.46 | 13.53 / 17.54 |
 |  |  | Russian | 5.47 / 7.22 | 4.89 / 7.04 |
 |  |  | Ukrainian | 6.13 / 8.22 | 7.78 / 10.29 |
-| `en-es-it-pt` (62M) | 30.7 MiB | Spanish | 5.15 / 6.53 | 7.82 / 10.26 |
-|  |  | Italian | 4.90 / 6.33 | 8.64 / 10.97 |
-|  |  | Portuguese | 6.63 / 8.15 | 6.63 / 8.48 |
 | `uz` (64M) | 30.7 MiB | Uzbek (Latin) | 10.06 / 12.95 | 7.05 / 9.32 |
 |  |  | Uzbek (Mixed) | 9.69 / 12.67 | 6.81 / 9.24 |
 |  |  | Uzbek (Cyrillic) | 9.95 / 12.86 | 6.93 / 9.36 |
 | `uz-latn` (64M) | 28.5 MiB | Uzbek (Latin, single-language) | 10.06 / 12.95 | 7.05 / 9.32 |
-| `en-fa` (60M) | 28.7 MiB | Persian | 5.87 / 7.23 | 14.29 / 15.98 |
-| `en-km` (60M) | 28.7 MiB | Khmer (CER) | 8.21 / 9.95 | — |
-| `ar` (62M) | 29.8 MiB | Arabic | 4.73 / 5.21 | 5.95 / 6.53 |
-| `id-ms` (62M) | 29.9 MiB | Indonesian | 5.59 / 7.54 | 5.61 / 10.19 |
-|  |  | Malay | 7.98 / 10.01 | — |
-| `fr-de` (62M) | 30.8 MiB | French | 8.35 / 9.82 | 13.63 / 15.21 |
-|  |  | German | 6.88 / 7.96 | 9.30 / 10.20 |
-| `zh` (67M) | 35.5 MiB | Chinese (Simplified) (CER) | 9.16 | 12.57 |
-|  |  | Chinese (Traditional) (CER) | 9.04 | — |
-| `tr-az` (62M) | 29.9 MiB | Turkish | 7.72 / 9.12 | 9.19 / 11.03 |
-|  |  | Azerbaijani | 10.47 / 12.15 | 8.97 / 10.33 |
-| `hi-mr-ur` (62M) | 30.4 MiB | Hindi | 10.70 / 12.51 | 11.62 / 17.36 |
-|  |  | Marathi | 19.09 / 20.22 | 17.97 / 19.36 |
-|  |  | Urdu | 13.72 / 15.07 | 13.14 / 17.27 |
-| `pl-cs-sk` (62M) | 30.3 MiB | Polish | 7.08 / 8.13 | 5.53 / 6.36 |
-|  |  | Czech | 8.06 / 9.05 | 5.44 / 6.37 |
-|  |  | Slovak | 5.21 / 5.80 | 8.06 / 9.17 |
-| `bg-sr-hr-bs-sl-mk` (66M) | 35.1 MiB | Bulgarian | 9.13 / 12.46 | 10.68 / 14.33 |
-|  |  | Serbian (Cyrillic) | 6.58 / 10.56 | 6.13 / 9.85 |
-|  |  | Serbian (Latin) | 6.39 / 11.36 | — |
-|  |  | Croatian | 8.40 / 12.42 | — |
-|  |  | Bosnian | 8.99 / 13.11 | — |
-|  |  | Slovenian | 11.17 / 16.39 | 9.41 / 14.36 |
-|  |  | Macedonian | 6.08 / 7.95 | 6.12 / 9.21 |
-| `ko` (66M) | 36.0 MiB | Korean (CER) | 5.63 / 6.82 | 5.49 / 7.43 |
-| `vi` (66M) | 35.1 MiB | Vietnamese | 6.93 / 9.82 | 5.54 / 10.24 |
-| `nl-sv-no-da-is-af` (70M) | 36.5 MiB | Dutch | 11.40 / 19.45 | 7.27 / 20.18 |
-|  |  | Swedish | 14.33 / 24.03 | 11.64 / 24.07 |
-|  |  | Norwegian (Bokmål) | 8.94 / 14.69 | 19.74 / 42.70 |
-|  |  | Norwegian (Nynorsk) | — | 27.23 / 48.17 |
-|  |  | Danish | 17.17 / 27.66 | 18.01 / 30.50 |
-|  |  | Icelandic | 10.07 / 21.59 | – |
-|  |  | Afrikaans | 18.81 / 30.79 | – |
-| `ja` (70M) | 37.0 MiB | Japanese (Standard) (CER) | 7.35 / 13.91 | 21.82 / 25.45 |
-|  |  | Japanese (Hiragana) (CER) | 5.37 / 11.62 | 16.41 / 18.66 |
-|  |  | Japanese (Katakana) (CER) | 5.40 / 11.59 | 16.34 / 18.87 |
-| `he` (69M) | 36.1 MiB | Hebrew | 21.36 / 26.57 | 9.91 / 13.03 |
 
 `uz-latn` is the `uz` model trimmed to its Latin-Uzbek block only (no English, mixed or Cyrillic blocks): identical uz-Latn output, a smaller download. The shipped `uz` / `en-ru-uk` files requantize the decoder embedding, LSTM and joiner projections from int8 to int4 (group 32, MSE-tuned scales; the joiner output stays int8) — measured on the FLEURS uz test set (862 clips, beam 4) that costs ~0.2% WER (10.18% → 10.34%) for ~6% less size. Latin-Uzbek output written with Turkish-style letters (ş/ç/ğ/ö) is folded to sh/ch/gʻ/oʻ by the library.
 
